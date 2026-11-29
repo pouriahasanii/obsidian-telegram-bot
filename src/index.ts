@@ -5,6 +5,15 @@ import * as yaml from "js-yaml";
 import * as dotenv from "dotenv";
 import * as fs from "fs";
 import * as path from "path";
+import {
+  LIFECYCLE_STATUSES,
+  NoteStatus,
+  applyArchiveToNote,
+  createTargetFrontmatter,
+  encodeGitHubPath,
+  isHubOrSystemFile,
+  parseNoteMarkdown,
+} from "./frontmatter.js";
 
 const envCandidates = [
   path.resolve(process.cwd(), ".env"),
@@ -39,11 +48,12 @@ const ALLOWED_USERS = (process.env.ALLOWED_USER_IDS || "")
   .map((id) => id.trim())
   .filter(Boolean);
 
-if (!BOT_TOKEN || !GITHUB_TOKEN) {
-  console.error("Missing env vars:", {
+if (!BOT_TOKEN || !GITHUB_TOKEN || ALLOWED_USERS.length === 0) {
+  console.error("Missing required startup env vars:", {
     cwd: process.cwd(),
     hasBotToken: Boolean(BOT_TOKEN),
     hasGithubToken: Boolean(GITHUB_TOKEN),
+    allowedUserCount: ALLOWED_USERS.length,
   });
   process.exit(1);
 }
@@ -85,16 +95,7 @@ const ARCHIVE_SUBFOLDERS = [
   "General",
 ];
 
-const STATUS_LIST = [
-  "learn",
-  "AI",
-  "code",
-  "design",
-  "ebook",
-  "to-read",
-  "reference",
-  "archived",
-];
+const STATUS_LIST: readonly NoteStatus[] = LIFECYCLE_STATUSES;
 
 interface DraftNote {
   text: string;
@@ -141,14 +142,15 @@ function sanitizeFilename(name: string): string {
 async function ensureFolderHubs(): Promise<void> {
   for (const folder of DEFAULT_FOLDERS) {
     const hubPath = `${folder}/${folder}.md`;
+    const encodedHubPath = encodeGitHubPath(hubPath);
     try {
-      await githubApi.get(`/contents/${encodeURI(hubPath)}?ref=${GITHUB_BRANCH}`);
+      await githubApi.get(`/contents/${encodedHubPath}?ref=${GITHUB_BRANCH}`);
     } catch (err: any) {
       if (err?.response?.status === 404) {
         const icon = FOLDER_ICONS[folder] || "📁";
         const content = `# ${icon} ${folder}\n\n![[Dashboard.base#${folder}]]\n`;
         try {
-          await githubApi.put(`/contents/${encodeURI(hubPath)}`, {
+          await githubApi.put(`/contents/${encodedHubPath}`, {
             message: `📁 Create clickable folder hub for ${folder}`,
             content: Buffer.from(content, "utf8").toString("base64"),
             branch: GITHUB_BRANCH,
@@ -299,7 +301,7 @@ async function uploadImageToGitHub(draft: DraftNote, dateStr: string, shortId: s
     if (!imgBuffer || imgBuffer.length === 0) return undefined;
 
     const assetPath = `assets/${dateStr}_${shortId}.${ext}`;
-    await githubApi.put(`/contents/${encodeURI(assetPath)}`, {
+    await githubApi.put(`/contents/${encodeGitHubPath(assetPath)}`, {
       message: `🖼️ Save post image: ${assetPath}`,
       content: imgBuffer.toString("base64"),
       branch: GITHUB_BRANCH,
@@ -342,21 +344,21 @@ async function saveNoteToGitHub(draft: DraftNote, status: string): Promise<{ fil
 
   const assetPath = await uploadImageToGitHub(draft, dateStr, shortId);
 
-  const frontmatter: Record<string, any> = {
+  const frontmatter = createTargetFrontmatter({
     title: draft.title,
     category,
-    status,
+    status: (status as NoteStatus) || "inbox",
     source: draft.source,
-    captured_at: now.toISOString(),
-    tags: [`cat/${category}`, `status/${status}`, `src/${draft.source}`],
-  };
-  if (draft.author) frontmatter.author = draft.author;
-  if (draft.url) frontmatter.url = draft.url;
-  if (assetPath) frontmatter.image = assetPath;
+    author: draft.author,
+    url: draft.url,
+    image: assetPath,
+    hasText: Boolean(draft.userNote || draft.text),
+    now,
+  });
 
   const lines: string[] = [
     "---",
-    yaml.dump(frontmatter).trim(),
+    yaml.dump(frontmatter, { lineWidth: -1 }).trim(),
     "---",
     "",
     `# ${draft.title}`,
@@ -383,27 +385,27 @@ async function saveNoteToGitHub(draft: DraftNote, status: string): Promise<{ fil
 
   const base64Content = Buffer.from(lines.join("\n"), "utf8").toString("base64");
 
-  const res = await githubApi.put(`/contents/${encodeURI(filePath)}`, {
+  const res = await githubApi.put(`/contents/${encodeGitHubPath(filePath)}`, {
     message: `📥 Capture [${category}/${status}]: ${draft.title}`,
     content: base64Content,
     branch: GITHUB_BRANCH,
   });
 
   const fileUrl =
-    res.data?.content?.html_url || `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/blob/${GITHUB_BRANCH}/${filePath}`;
+    res.data?.content?.html_url ||
+    `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/blob/${GITHUB_BRANCH}/${encodeGitHubPath(filePath)}`;
   return { fileUrl, savedImage: Boolean(assetPath) };
 }
 
 async function sendDailyTrain(chatId: number | string, isScheduled = false): Promise<void> {
   try {
-    const res = await githubApi.get(`/contents/00_Inbox?ref=${GITHUB_BRANCH}`);
+    const res = await githubApi.get(`/contents/${encodeGitHubPath("00_Inbox")}?ref=${GITHUB_BRANCH}`);
     const files = Array.isArray(res.data)
       ? res.data.filter(
           (f: any) =>
             f.type === "file" &&
             f.name.endsWith(".md") &&
-            f.name !== "00_Inbox.md" &&
-            f.name !== "README.md"
+            !isHubOrSystemFile("00_Inbox", f.name)
         )
       : [];
 
@@ -424,13 +426,11 @@ async function sendDailyTrain(chatId: number | string, isScheduled = false): Pro
     );
 
     for (const file of picked) {
-      const fileRes = await githubApi.get(`/contents/${encodeURI(file.path)}?ref=${GITHUB_BRANCH}`);
+      const fileRes = await githubApi.get(`/contents/${encodeGitHubPath(file.path)}?ref=${GITHUB_BRANCH}`);
       const rawContent = Buffer.from(fileRes.data.content, "base64").toString("utf8");
-      const titleMatch = rawContent.match(/^#\s+(.+)$/m);
-      const urlMatch = rawContent.match(/url:\s*(https?:\/\/\S+)/i);
-      const displayTitle = titleMatch ? titleMatch[1].trim() : file.name.replace(/\.md$/, "");
-
-      const bodyWithoutFm = rawContent.replace(/^---[\s\S]*?---\s*/, "").trim();
+      const parsed = parseNoteMarkdown(rawContent);
+      const displayTitle = parsed.title || file.name.replace(/\.md$/, "");
+      const bodyWithoutFm = parsed.body.trim();
       const snippet = bodyWithoutFm.slice(0, 260).replace(/\n{3,}/g, "\n\n");
 
       const key = Math.random().toString(36).substring(2, 9);
@@ -441,7 +441,7 @@ async function sendDailyTrain(chatId: number | string, isScheduled = false): Pro
         .row()
         .text("⏭ فعلاً در Inbox بماند", `tr:skip:${key}`);
 
-      const linkLine = urlMatch ? `\n🔗 <a href="${urlMatch[1]}">باز کردن لینک منبع</a>` : "";
+      const linkLine = parsed.url ? `\n🔗 <a href="${escapeHtml(parsed.url)}">باز کردن لینک منبع</a>` : "";
       await bot.api.sendMessage(
         chatId,
         `📌 <b>${escapeHtml(displayTitle)}</b>${linkLine}\n\n${escapeHtml(snippet)}${bodyWithoutFm.length > 260 ? "..." : ""}`,
@@ -456,20 +456,19 @@ async function sendDailyTrain(chatId: number | string, isScheduled = false): Pro
 }
 
 async function archiveTrainItem(item: TrainItem, subfolder: string): Promise<string> {
-  const fileRes = await githubApi.get(`/contents/${encodeURI(item.path)}?ref=${GITHUB_BRANCH}`);
-  let content = Buffer.from(fileRes.data.content, "base64").toString("utf8");
-  if (/^status:\s*.+$/m.test(content)) {
-    content = content.replace(/^status:\s*.+$/m, "status: archived");
-  }
+  const encodedSrc = encodeGitHubPath(item.path);
+  const fileRes = await githubApi.get(`/contents/${encodedSrc}?ref=${GITHUB_BRANCH}`);
+  const rawContent = Buffer.from(fileRes.data.content, "base64").toString("utf8");
+  const content = applyArchiveToNote(rawContent);
   const destPath = `99_Archive/${subfolder}/${item.name}`;
 
-  const putRes = await githubApi.put(`/contents/${encodeURI(destPath)}`, {
+  const putRes = await githubApi.put(`/contents/${encodeGitHubPath(destPath)}`, {
     message: `🗄️ Archive reviewed note to 99_Archive/${subfolder}`,
     content: Buffer.from(content, "utf8").toString("base64"),
     branch: GITHUB_BRANCH,
   });
 
-  await githubApi.delete(`/contents/${encodeURI(item.path)}`, {
+  await githubApi.delete(`/contents/${encodedSrc}`, {
     data: {
       message: `🧹 Remove archived note from 00_Inbox: ${item.name}`,
       sha: fileRes.data.sha,
@@ -479,7 +478,7 @@ async function archiveTrainItem(item: TrainItem, subfolder: string): Promise<str
 
   return (
     putRes.data?.content?.html_url ||
-    `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/blob/${GITHUB_BRANCH}/${destPath}`
+    `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/blob/${GITHUB_BRANCH}/${encodeGitHubPath(destPath)}`
   );
 }
 
@@ -514,7 +513,7 @@ function startDailyTrainScheduler() {
 
 bot.use(async (ctx, next) => {
   const userId = String(ctx.from?.id || "");
-  if (ALLOWED_USERS.length > 0 && !ALLOWED_USERS.includes(userId)) {
+  if (!ALLOWED_USERS.includes(userId)) {
     await ctx.reply("⛔ شما مجاز به استفاده از این ربات نیستید.");
     return;
   }
@@ -627,7 +626,7 @@ bot.on("callback_query:data", async (ctx) => {
         const destUrl = await archiveTrainItem(item, subfolder);
         trainItems.delete(key);
         await ctx.editMessageText(
-          `✅ <b>مرور و آرشیو شد!</b>\n\n🗄️ <b>مسیر جدید:</b> <code>99_Archive/${escapeHtml(subfolder)}</code>\n🔗 <a href="${destUrl}">مشاهده در گیت‌هاب</a>`,
+          `✅ <b>مرور و آرشیو شد!</b>\n\n🗄️ <b>مسیر جدید:</b> <code>99_Archive/${escapeHtml(subfolder)}</code>\n🔗 <a href="${escapeHtml(destUrl)}">مشاهده در گیت‌هاب</a>`,
           { parse_mode: "HTML" }
         );
       } catch (err: any) {
@@ -672,7 +671,7 @@ bot.on("callback_query:data", async (ctx) => {
       drafts.delete(userId);
       const imgBadge = savedImage ? "\n🖼️ <b>تصویر:</b> در پوشه <code>assets/</code> ذخیره شد" : "";
       await ctx.editMessageText(
-        `✅ <b>در Obsidian و GitHub ذخیره شد!</b>\n\n📁 <b>پوشه:</b> <code>${escapeHtml(draft.folder || "00_Inbox")}</code>\n🏷 <b>وضعیت:</b> <code>${escapeHtml(status)}</code>\n🌐 <b>منبع:</b> ${escapeHtml(draft.source)}${imgBadge}\n🔗 <a href="${fileUrl}">مشاهده فایل در گیت‌هاب</a>`,
+        `✅ <b>در Obsidian و GitHub ذخیره شد!</b>\n\n📁 <b>پوشه:</b> <code>${escapeHtml(draft.folder || "00_Inbox")}</code>\n🏷 <b>وضعیت:</b> <code>${escapeHtml(status)}</code>\n🌐 <b>منبع:</b> ${escapeHtml(draft.source)}${imgBadge}\n🔗 <a href="${escapeHtml(fileUrl)}">مشاهده فایل در گیت‌هاب</a>`,
         { parse_mode: "HTML" }
       );
     } catch (err: any) {
